@@ -36,9 +36,24 @@ With Docker Compose, copy .env.example to .env and set a development profile and
 - Cognito invite-only login and API Gateway JWT validation protect a FastAPI Lambda. The API gets the owner from the verified gateway event. Keep Lambda private.
 - The browser sends an MP4/MOV directly to a private S3 temporary key using a ten-minute signed PUT bound to MIME and length. The API checks ownership and probes the uploaded bytes before copying them into a worker-only path.
 - DynamoDB stores jobs and current recipe versions. Conditional writes prevent stale saves and duplicate claims. SQS delivers IDs to a Fargate worker with no inbound ports. One task processes one job at a time.
-- FFmpeg normalizes the clip, Amazon Transcribe provides word timestamps, and the worker samples timestamped candidates roughly four times per second. OpenCV selects frames locally. Bedrock receives batches of up to eight selected images with timestamped speech within three seconds of each image. Strands runs translation and structured synthesis. Timestamps are assigned from the transcript and decoded frames. Model-generated observations still require human review.
+- FFmpeg normalizes the clip, Amazon Transcribe provides word timestamps, and the worker samples timestamped candidates roughly four times per second. OpenCV selects frames locally. Bedrock receives batches of up to eight selected images with timestamped speech within three seconds of each image. Four named Strands agents handle translation, visual interpretation, synthesis and review. Timestamps are assigned from the transcript and decoded frames. Model-generated observations still require human review.
 - The validator checks reference IDs, orders steps and accepts only a restricted set of spoken numeric quantities with matching ingredient text and speech confidence. It deliberately underreports some quantities, especially translated ones. An observed label indicates a transcript match, not an independent guarantee. Keep recordings with multiple ingredients per phrase under close review.
 - Edited fields are versioned against the latest draft. The app keeps unsaved changes in tab storage. Saving updates the current recipe while preserving source evidence. JSON downloads include the transcript and observations. PDF uses the browser print dialog. Treat exports as private.
+
+## Strands agents
+
+The worker creates a fresh Strands Agent with the configured Bedrock model for each invocation. It orchestrates the roles in order, with typed outputs and a three-call guard per invocation. The model has no application tools for changing files, permissions or saved recipes.
+
+| Agent | Input | Result |
+| --- | --- | --- |
+| SpeechAgent | Timestamped utterances from Transcribe when available | English translations linked to the original speech |
+| VisualAgent | Up to eight OpenCV-selected JPEGs and nearby utterances | Frame-indexed observations including visible actions, cues and uncertainty |
+| RecipeAgent | Chronologically merged speech and visual evidence | Structured ingredients and steps with source references |
+| ValidationAgent | Draft after deterministic checks plus original evidence | Questions about unsupported, contradictory or ambiguous ingredients and steps |
+
+The worker rejects duplicate or out-of-range visual references and invalid review targets. Each finding must cite an existing source attached to its target and may link additional conflicting evidence. The validation agent can reduce confidence or remove a disputed quantity. It cannot supply a replacement amount, mark a quantity confirmed or rewrite evidence. Findings appear in the review editor until the user saves. Review them before saving. The model can miss problems, so human verification remains necessary.
+
+The visual agent replaces the direct Bedrock call and uses a separate cache namespace. The validation pass adds Bedrock usage. Rebuild the worker and frontend together. Existing saved recipes are not reprocessed.
 
 ## OpenCV frame selection
 
@@ -79,7 +94,7 @@ cfn-lint infra/build.yml infra/stack.yml
 bash -n infra/deploy.sh
 ```
 
-The integration test generates a 31-second clip, uses real FFmpeg, FFprobe, FastAPI, SQLite and the worker, and substitutes test doubles for cloud storage and inference. It does not measure AI accuracy. Use [the release checklist](AWS-SETUP.md#release-checks) before sharing a deployment.
+The integration test generates a 31-second clip, uses real FFmpeg, FFprobe, FastAPI, SQLite and the worker, and exercises all four Strands agents with simulated storage, transcription and Bedrock responses. It does not measure AI accuracy. Use [the release checklist](AWS-SETUP.md#release-checks) before sharing a deployment.
 
 ## Scope
 

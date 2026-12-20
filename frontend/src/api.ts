@@ -20,6 +20,13 @@ export type Step = {
   ingredients: number[];
 };
 export type Recipe = {
+  findings?: {
+    target: "ingredient" | "step";
+    index: number;
+    issue: "unsupported" | "contradiction" | "ambiguous";
+    question: string;
+    refs: string[];
+  }[];
   title: string;
   ingredients: Item[];
   steps: Step[];

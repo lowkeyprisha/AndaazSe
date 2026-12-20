@@ -78,6 +78,42 @@ def test_transcript():
     assert words[0]["text"] == "घी।" and words[0]["start"] == 1
 
 
+@pytest.mark.parametrize("indexes", [[1], [0, 0]])
+def test_visual_agent_rejects_invalid_frame_links(indexes, tmp_path, monkeypatch):
+    frame = tmp_path / "frame.jpg"
+    frame.write_bytes(b"test")
+    report = pipeline.VisualReport(
+        observations=[dict(index=i, text="Stirring", uncertainty="") for i in indexes]
+    )
+    monkeypatch.setattr(pipeline, "agent", lambda *a, **kw: report)
+    with pytest.raises(ValueError, match="frame reference"):
+        pipeline.visual_agent([(1, frame)], [])
+
+
+def test_validation_agent_can_only_downgrade(monkeypatch):
+    checked = pipeline.validate(draft(), speech("50 g ghee"))
+    assert checked["ingredients"][0]["status"] == "observed"
+    finding = pipeline.Finding(
+        target="ingredient",
+        index=0,
+        issue="contradiction",
+        refs=["s0"],
+        question="How much ghee did you add?",
+    )
+    monkeypatch.setattr(
+        pipeline, "agent", lambda *a: pipeline.ValidationReport(findings=[finding])
+    )
+    item = pipeline.validation_agent(checked)["ingredients"][0]
+    assert item["status"] == "unknown" and item["quantity"] == ""
+    assert item["question"] == finding.question
+    finding.refs = ["invented"]
+    with pytest.raises(ValueError, match="validation evidence"):
+        pipeline.validation_agent(checked)
+    finding.index = 10
+    with pytest.raises(ValueError, match="review target"):
+        pipeline.validation_agent(checked)
+
+
 def test_version_ownership_and_export(setup):
     j = {
         "id": "one",
@@ -193,14 +229,57 @@ def test_video_to_export_with_cloud_boundaries_stubbed(tmp_path, setup, monkeypa
         monkeypatch.setattr(module, "aws", lambda service: s3)
     monkeypatch.setattr(main, "queue", None)
     monkeypatch.setattr(pipeline, "transcribe", lambda j: speech("thoda sa ghee"))
-    monkeypatch.setattr(pipeline, "watch", lambda batch, speech: {"0": "Orange frame"})
-    monkeypatch.setattr(
-        pipeline,
-        "agent",
-        lambda prompt, data, schema: (
-            pipeline.Gloss(translations=[]) if schema is pipeline.Gloss else draft()
-        ),
-    )
+    # Exercise real Strands agents and Bedrock request formatting without network access.
+    import json
+    from botocore.client import BaseClient
+
+    monkeypatch.setenv("AWS_EC2_METADATA_DISABLED", "true")
+    monkeypatch.setenv("AWS_ACCESS_KEY_ID", "testing")
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "testing")
+    requests = []
+    replies = [
+        {"translations": [{"id": "s0", "english": "A little ghee"}]},
+        {
+            "observations": [
+                {
+                    "index": 0,
+                    "text": "Orange frame",
+                    "uncertainty": "Ingredient unclear",
+                }
+            ]
+        },
+        draft().model_dump(),
+        {
+            "findings": [
+                {
+                    "target": "step",
+                    "index": 0,
+                    "issue": "unsupported",
+                    "refs": ["s0", "f0"],
+                    "question": "Was the ghee stirred in?",
+                }
+            ]
+        },
+    ]
+
+    def converse(client, operation, params):
+        assert operation == "Converse"
+        payload = replies[len(requests)]
+        requests.append(params)
+        tools = params.get("toolConfig", {}).get("tools", [])
+        if tools:
+            name = tools[0]["toolSpec"]["name"]
+            content = {"toolUse": {"toolUseId": "call", "name": name, "input": payload}}
+        else:
+            content = {"text": json.dumps(payload)}
+        return {
+            "output": {"message": {"role": "assistant", "content": [content]}},
+            "stopReason": "tool_use" if tools else "end_turn",
+            "usage": {"inputTokens": 10, "outputTokens": 10, "totalTokens": 20},
+            "metrics": {"latencyMs": 1},
+        }
+
+    monkeypatch.setattr(BaseClient, "_make_api_call", converse)
     source = tmp_path / "video.mp4"
     subprocess.run(
         [
@@ -235,10 +314,24 @@ def test_video_to_export_with_cloud_boundaries_stubbed(tmp_path, setup, monkeypa
     worker.handle(job["id"])
     result = setup.get(path).json()
     assert result["status"] == "NEEDS_REVIEW", result
+    assert len(requests) == 4
+    blocks = requests[1]["messages"][0]["content"]
+    assert any("thoda sa ghee" in block.get("text", "") for block in blocks)
+    assert any(
+        block.get("image", {})
+        .get("source", {})
+        .get("bytes", b"")
+        .startswith(b"\xff\xd8")
+        for block in blocks
+    )
+    assert "Ingredient unclear" in result["recipe"]["evidence"][0]["text"]
+    assert "Ingredient unclear" in requests[-1]["messages"][0]["content"][0]["text"]
+    assert result["recipe"]["findings"] == replies[-1]["findings"]
     assert result["recipe"]["evidence"][0]["kind"] == "frame"
     assert result["recipe"]["ingredients"][0]["status"] == "unknown"
     correction = result["recipe"]
     correction.pop("evidence")
+    correction.pop("findings")
     correction["ingredients"][0]["quantity"] = "1 tsp"
     assert setup.patch(path + "/answers", json=correction).status_code == 200
     assert setup.get(path + "/export").json()["ingredients"][0]["quantity"] == "1 tsp"
