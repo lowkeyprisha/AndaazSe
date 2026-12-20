@@ -1,0 +1,69 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Resources:
+  Assets:
+    Type: AWS::S3::Bucket
+    Properties:
+      PublicAccessBlockConfiguration: {BlockPublicAcls: true, BlockPublicPolicy: true, IgnorePublicAcls: true, RestrictPublicBuckets: true}
+      LifecycleConfiguration:
+        Rules: [{Status: Enabled, ExpirationInDays: 2}]
+  Images:
+    Type: AWS::ECR::Repository
+    Properties:
+      ImageScanningConfiguration: {ScanOnPush: true}
+  Role:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: {Service: codebuild.amazonaws.com}
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: build
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: ['logs:CreateLogGroup','logs:CreateLogStream','logs:PutLogEvents','ecr:GetAuthorizationToken']
+                Resource: '*'
+              - Effect: Allow
+                Action: ['s3:GetObject','s3:PutObject','s3:GetObjectVersion']
+                Resource: !Sub '${Assets.Arn}/*'
+              - Effect: Allow
+                Action: ['ecr:BatchCheckLayerAvailability','ecr:CompleteLayerUpload','ecr:InitiateLayerUpload','ecr:PutImage','ecr:UploadLayerPart']
+                Resource: !GetAtt Images.Arn
+  Builder:
+    Type: AWS::CodeBuild::Project
+    Properties:
+      ServiceRole: !GetAtt Role.Arn
+      Artifacts: {Type: NO_ARTIFACTS}
+      TimeoutInMinutes: 25
+      Environment:
+        ComputeType: BUILD_GENERAL1_SMALL
+        Image: aws/codebuild/standard:7.0
+        Type: LINUX_CONTAINER
+        PrivilegedMode: true
+        EnvironmentVariables:
+          - {Name: REPO, Value: !GetAtt Images.RepositoryUri}
+          - {Name: ASSETS, Value: !Ref Assets}
+      Source:
+        Type: S3
+        Location: !Sub '${Assets}/source.zip'
+        BuildSpec: |
+          version: 0.2
+          phases:
+            install:
+              runtime-versions:
+                nodejs: 22
+            build:
+              commands:
+                - (cd frontend && npm ci && npm run build)
+                - aws s3 sync frontend/dist "s3://$ASSETS/web/$TAG"
+                - aws ecr get-login-password | docker login --username AWS --password-stdin "${REPO%%/*}"
+                - DOCKER_BUILDKIT=0 docker build -t "$REPO:$TAG" backend
+                - docker push "$REPO:$TAG"
+Outputs:
+  Assets: {Value: !Ref Assets}
+  Builder: {Value: !Ref Builder}
+  Repo: {Value: !GetAtt Images.RepositoryUri}

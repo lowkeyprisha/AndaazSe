@@ -1,0 +1,296 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Parameters:
+  Image: {Type: String}
+  Vpc: {Type: 'AWS::EC2::VPC::Id'}
+  Subnets: {Type: 'List<AWS::EC2::Subnet::Id>'}
+  Workers: {Type: Number, Default: 1, AllowedValues: [0,1,2]}
+Resources:
+  Web:
+    Type: AWS::S3::Bucket
+    Properties:
+      PublicAccessBlockConfiguration: {BlockPublicAcls: true, BlockPublicPolicy: true, IgnorePublicAcls: true, RestrictPublicBuckets: true}
+  Access:
+    Type: AWS::CloudFront::OriginAccessControl
+    Properties:
+      OriginAccessControlConfig:
+        Name: !Sub '${AWS::StackName}-web'
+        OriginAccessControlOriginType: s3
+        SigningBehavior: always
+        SigningProtocol: sigv4
+  Site:
+    Type: AWS::CloudFront::Distribution
+    Properties:
+      DistributionConfig:
+        Enabled: true
+        DefaultRootObject: index.html
+        Origins:
+          - Id: web
+            DomainName: !GetAtt Web.RegionalDomainName
+            OriginAccessControlId: !GetAtt Access.Id
+            S3OriginConfig: {OriginAccessIdentity: ''}
+        DefaultCacheBehavior:
+          TargetOriginId: web
+          ViewerProtocolPolicy: redirect-to-https
+          Compress: true
+          CachePolicyId: 658327ea-f89d-4fab-a63d-7e88639e58f6
+  WebPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref Web
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: {Service: cloudfront.amazonaws.com}
+            Action: s3:GetObject
+            Resource: !Sub '${Web.Arn}/*'
+            Condition:
+              StringEquals:
+                AWS:SourceArn: !Sub 'arn:aws:cloudfront::${AWS::AccountId}:distribution/${Site}'
+  Media:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault: {SSEAlgorithm: AES256}
+      PublicAccessBlockConfiguration: {BlockPublicAcls: true, BlockPublicPolicy: true, IgnorePublicAcls: true, RestrictPublicBuckets: true}
+      CorsConfiguration:
+        CorsRules:
+          - AllowedMethods: [PUT,GET,HEAD]
+            AllowedOrigins: [!Sub 'https://${Site.DomainName}']
+            AllowedHeaders: ['*']
+      LifecycleConfiguration:
+        Rules:
+          - Status: Enabled
+            AbortIncompleteMultipartUpload: {DaysAfterInitiation: 1}
+            Prefix: jobs/
+          - Status: Enabled
+            Prefix: temporary/
+            ExpirationInDays: 1
+  Jobs:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - {AttributeName: id, AttributeType: S}
+        - {AttributeName: ownerId, AttributeType: S}
+      KeySchema: [{AttributeName: id, KeyType: HASH}]
+      GlobalSecondaryIndexes:
+        - IndexName: byOwner
+          KeySchema: [{AttributeName: ownerId, KeyType: HASH}]
+          Projection: {ProjectionType: ALL}
+  Queue:
+    Type: AWS::SQS::Queue
+    Properties:
+      VisibilityTimeout: 3600
+      SqsManagedSseEnabled: true
+  Users:
+    Type: AWS::Cognito::UserPool
+    Properties:
+      UsernameAttributes: [email]
+      AutoVerifiedAttributes: [email]
+      AdminCreateUserConfig: {AllowAdminCreateUserOnly: true}
+  Client:
+    Type: AWS::Cognito::UserPoolClient
+    Properties:
+      UserPoolId: !Ref Users
+      GenerateSecret: false
+      ExplicitAuthFlows: [ALLOW_USER_PASSWORD_AUTH, ALLOW_REFRESH_TOKEN_AUTH]
+      PreventUserExistenceErrors: ENABLED
+  Logs:
+    Type: AWS::Logs::LogGroup
+    Properties: {RetentionInDays: 7}
+  ApiRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: {Service: lambda.amazonaws.com}
+            Action: sts:AssumeRole
+      ManagedPolicyArns: ['arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole']
+      Policies:
+        - PolicyName: api
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: ['dynamodb:GetItem','dynamodb:PutItem','dynamodb:DeleteItem','dynamodb:Query']
+                Resource: [!GetAtt Jobs.Arn,!Sub '${Jobs.Arn}/index/byOwner']
+              - Effect: Allow
+                Action: 'sqs:SendMessage'
+                Resource: !GetAtt Queue.Arn
+              - Effect: Allow
+                Action: 's3:ListBucket'
+                Resource: !GetAtt Media.Arn
+              - Effect: Allow
+                Action: ['s3:PutObject','s3:DeleteObject','s3:GetObject']
+                Resource: [!Sub '${Media.Arn}/jobs/*',!Sub '${Media.Arn}/temporary/*']
+              - Effect: Allow
+                Action: 'transcribe:DeleteTranscriptionJob'
+                Resource: !Sub 'arn:aws:transcribe:${AWS::Region}:${AWS::AccountId}:transcription-job/andaaz-*'
+  Backend:
+    Type: AWS::Lambda::Function
+    Properties:
+      Role: !GetAtt ApiRole.Arn
+      PackageType: Image
+      Code: {ImageUri: !Ref Image}
+      ImageConfig:
+        EntryPoint: ['/usr/local/bin/python','-m','awslambdaric']
+        Command: [main.handler]
+        WorkingDirectory: /app
+      MemorySize: 2048
+      Timeout: 29
+      Environment:
+        Variables:
+          TABLE: !Ref Jobs
+          RECIPE_BUCKET: !Ref Media
+          QUEUE_URL: !Ref Queue
+  Api:
+    Type: AWS::ApiGatewayV2::Api
+    Properties:
+      Name: !Ref AWS::StackName
+      ProtocolType: HTTP
+      CorsConfiguration:
+        AllowOrigins: [!Sub 'https://${Site.DomainName}']
+        AllowHeaders: [authorization,content-type]
+        AllowMethods: [GET,POST,PATCH,DELETE,OPTIONS]
+  Auth:
+    Type: AWS::ApiGatewayV2::Authorizer
+    Properties:
+      ApiId: !Ref Api
+      AuthorizerType: JWT
+      Name: users
+      IdentitySource: ['$request.header.Authorization']
+      JwtConfiguration:
+        Audience: [!Ref Client]
+        Issuer: !Sub 'https://cognito-idp.${AWS::Region}.amazonaws.com/${Users}'
+  Integration:
+    Type: AWS::ApiGatewayV2::Integration
+    Properties:
+      ApiId: !Ref Api
+      IntegrationType: AWS_PROXY
+      IntegrationUri: !GetAtt Backend.Arn
+      PayloadFormatVersion: '2.0'
+  Route:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref Api
+      RouteKey: 'ANY /{proxy+}'
+      AuthorizationType: JWT
+      AuthorizerId: !Ref Auth
+      Target: !Sub 'integrations/${Integration}'
+  Stage:
+    Type: AWS::ApiGatewayV2::Stage
+    Properties:
+      ApiId: !Ref Api
+      StageName: '$default'
+      AutoDeploy: true
+      DefaultRouteSettings: {ThrottlingBurstLimit: 30, ThrottlingRateLimit: 15}
+  Permit:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref Backend
+      Action: lambda:InvokeFunction
+      Principal: apigateway.amazonaws.com
+      SourceArn: !Sub 'arn:aws:execute-api:${AWS::Region}:${AWS::AccountId}:${Api}/*'
+  ExecRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: {Service: ecs-tasks.amazonaws.com}
+            Action: sts:AssumeRole
+      ManagedPolicyArns: ['arn:aws:iam::aws:policy/service-role/AmazonECSTaskExecutionRolePolicy']
+  WorkerRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: {Service: ecs-tasks.amazonaws.com}
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: worker
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: ['dynamodb:GetItem','dynamodb:PutItem']
+                Resource: !GetAtt Jobs.Arn
+              - Effect: Allow
+                Action: ['sqs:ReceiveMessage','sqs:DeleteMessage']
+                Resource: !GetAtt Queue.Arn
+              - Effect: Allow
+                Action: 's3:ListBucket'
+                Resource: !GetAtt Media.Arn
+              - Effect: Allow
+                Action: ['s3:GetObject','s3:PutObject','s3:DeleteObject']
+                Resource: [!Sub '${Media.Arn}/jobs/*',!Sub '${Media.Arn}/temporary/*']
+              - Effect: Allow
+                Action: ['transcribe:StartTranscriptionJob','transcribe:GetTranscriptionJob','transcribe:DeleteTranscriptionJob']
+                Resource: !Sub 'arn:aws:transcribe:${AWS::Region}:${AWS::AccountId}:transcription-job/andaaz-*'
+              - Effect: Allow
+                Action: ['bedrock:InvokeModel','bedrock:InvokeModelWithResponseStream']
+                Resource:
+                  - !Sub 'arn:aws:bedrock:${AWS::Region}:${AWS::AccountId}:inference-profile/us.amazon.nova-2-lite-v1:0'
+                  - 'arn:aws:bedrock:us-*::foundation-model/amazon.nova-2-lite-v1:0'
+  Cluster:
+    Type: AWS::ECS::Cluster
+  Security:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      VpcId: !Ref Vpc
+      GroupDescription: Worker outbound only
+  Task:
+    Type: AWS::ECS::TaskDefinition
+    Properties:
+      Cpu: '1024'
+      Memory: '3072'
+      NetworkMode: awsvpc
+      RequiresCompatibilities: [FARGATE]
+      ExecutionRoleArn: !GetAtt ExecRole.Arn
+      TaskRoleArn: !GetAtt WorkerRole.Arn
+      ContainerDefinitions:
+        - Name: worker
+          Image: !Ref Image
+          Essential: true
+          User: '65534'
+          Environment:
+            - {Name: AWS_REGION, Value: !Ref 'AWS::Region'}
+            - {Name: RECIPE_BUCKET, Value: !Ref Media}
+            - {Name: TABLE, Value: !Ref Jobs}
+            - {Name: QUEUE_URL, Value: !Ref Queue}
+            - {Name: MODEL_ID, Value: 'us.amazon.nova-2-lite-v1:0'}
+          LogConfiguration:
+            LogDriver: awslogs
+            Options:
+              awslogs-group: !Ref Logs
+              awslogs-region: !Ref AWS::Region
+              awslogs-stream-prefix: worker
+  Service:
+    Type: AWS::ECS::Service
+    Properties:
+      Cluster: !Ref Cluster
+      TaskDefinition: !Ref Task
+      DesiredCount: !Ref Workers
+      LaunchType: FARGATE
+      DeploymentConfiguration:
+        DeploymentCircuitBreaker: {Enable: true, Rollback: true}
+      NetworkConfiguration:
+        AwsvpcConfiguration:
+          AssignPublicIp: ENABLED
+          SecurityGroups: [!Ref Security]
+          Subnets: !Ref Subnets
+Outputs:
+  URL: {Value: !Sub 'https://${Site.DomainName}'}
+  Distribution: {Value: !Ref Site}
+  Web: {Value: !Ref Web}
+  Bucket: {Value: !Ref Media}
+  API: {Value: !GetAtt Api.ApiEndpoint}
+  Pool: {Value: !Ref Users}
+  Client: {Value: !Ref Client}

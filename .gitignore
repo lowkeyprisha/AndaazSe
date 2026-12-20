@@ -1,0 +1,12 @@
+node_modules/
+dist/
+.env*
+!.env.example
+*.sqlite*
+__pycache__/
+.venv/
+.pytest_cache/
+.ruff_cache/
+*.zip
+.local/
+frontend/public/config.json

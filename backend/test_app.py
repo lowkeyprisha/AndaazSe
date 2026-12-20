@@ -1,0 +1,242 @@
+import subprocess, pytest
+from fastapi.testclient import TestClient
+from fastapi import HTTPException
+import core, main, pipeline, worker
+
+
+@pytest.fixture
+def setup(tmp_path, monkeypatch):
+    monkeypatch.setattr(core, "dbfile", str(tmp_path / "test.db"))
+    monkeypatch.setattr(core, "table", None)
+    monkeypatch.setattr(main, "table", None)
+    monkeypatch.setenv("LOCAL_ONLY", "1")
+    return TestClient(main.app)
+
+
+def draft():
+    return core.Draft(
+        title="Halwa",
+        ingredients=[
+            dict(
+                name="Ghee",
+                quantity="50 g",
+                refs=["s0"],
+                status="confirmed",
+                question="",
+            )
+        ],
+        steps=[
+            dict(instruction="Stir in ghee", cue="Glossy", ingredients=[0], refs=["s0"])
+        ],
+    )
+
+
+def speech(text):
+    return [dict(id="s0", kind="speech", start=2, end=4, text=text, confidence=0.99)]
+
+
+def test_bounds_and_provenance():
+    for quote in [
+        "thoda sa ghee",
+        "150 g ghee",
+        "50 g flour",
+        "50 g flour and ghee",
+        "about 50 g ghee",
+    ]:
+        assert (
+            pipeline.validate(draft(), speech(quote))["ingredients"][0]["status"]
+            == "unknown"
+        )
+    assert (
+        pipeline.validate(draft(), speech("50 g ghee"))["ingredients"][0]["status"]
+        == "observed"
+    )
+    with pytest.raises(ValueError):
+        pipeline.validate(draft(), [])
+    d = draft()
+    d.steps[0].ingredients = [2]
+    with pytest.raises(ValueError):
+        pipeline.validate(d, speech("thoda sa ghee"))
+
+
+def test_transcript():
+    words = pipeline.utterances(
+        {
+            "results": {
+                "items": [
+                    dict(
+                        type="pronunciation",
+                        start_time=1,
+                        end_time=2,
+                        alternatives=[dict(content="घी", confidence="0.9")],
+                    ),
+                    dict(type="punctuation", alternatives=[dict(content="।")]),
+                ]
+            }
+        }
+    )
+    assert words[0]["text"] == "घी।" and words[0]["start"] == 1
+
+
+def test_version_ownership_and_export(setup):
+    j = {
+        "id": "one",
+        "owner": "local",
+        "status": "NEEDS_REVIEW",
+        "title": "Halwa",
+        "recipe": pipeline.validate(draft(), speech("thoda sa ghee")),
+    }
+    core.save(j)
+    with pytest.raises(HTTPException):
+        core.read("one", "else")
+    data = setup.get("/jobs/one/recipe").json()
+    data.pop("evidence")
+    data["ingredients"][0]["quantity"] = "1 tbsp"
+    assert setup.patch("/jobs/one/answers", json=data).status_code == 200
+    assert setup.patch("/jobs/one/answers", json=data).status_code == 409
+    item = setup.get("/jobs/one/export").json()["ingredients"][0]
+    assert item["status"] == "confirmed" and item["quantity"] == "1 tbsp"
+
+
+def test_consent_and_size(setup):
+    for size, consent in [(100000001, True), (123, False)]:
+        assert (
+            setup.post(
+                "/jobs",
+                json={
+                    "size": size,
+                    "consent": consent,
+                    "language": "mixed",
+                    "mime": "video/mp4",
+                },
+            ).status_code
+            == 422
+        )
+
+
+def test_video(tmp_path, setup, monkeypatch):
+    path = tmp_path / "input.mp4"
+    path.write_bytes(b"not media")
+    with pytest.raises(HTTPException):
+        core.probe(path)
+    subprocess.run(
+        [
+            "ffmpeg",
+            "-v",
+            "error",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=orange:s=160x128:r=10:d=31",
+            "-c:v",
+            "libx264",
+            str(path),
+        ],
+        check=True,
+    )
+    core.probe(path)
+    frames = pipeline.frames(path, tmp_path)
+    assert len(frames) == 16 and frames[2][0] == 4 and frames[2][1].exists()
+
+
+def test_claim_once(setup, monkeypatch):
+    core.save(dict(id="x", owner="local", status="QUEUED", attempts=0))
+    monkeypatch.setattr(
+        worker, "run", lambda *args: pipeline.validate(draft(), speech("Ghee"))
+    )
+    worker.handle("x")
+    worker.handle("x")
+    assert (
+        core.read("x")["attempts"] == 1 and core.read("x")["status"] == "NEEDS_REVIEW"
+    )
+
+
+def test_video_to_export_with_cloud_boundaries_stubbed(tmp_path, setup, monkeypatch):
+    from botocore.exceptions import ClientError
+    from pathlib import Path
+    from io import BytesIO
+
+    class Storage:
+        data = {}
+
+        def generate_presigned_url(self, *args, **kwargs):
+            return kwargs["Params"]["Key"]
+
+        def head_object(self, Bucket, Key):
+            return {"ContentLength": len(self.data[Key]), "ContentType": "video/mp4"}
+
+        def delete_object(self, Bucket, Key):
+            self.data.pop(Key, None)
+
+        def get_object(self, Bucket, Key):
+            if Key not in self.data:
+                raise ClientError({"Error": {"Code": "NoSuchKey"}}, "GetObject")
+            return {"Body": BytesIO(self.data[Key])}
+
+        def put_object(self, Bucket, Key, Body):
+            self.data[Key] = Body
+
+        def download_file(self, b, k, p):
+            if k not in self.data:
+                raise ClientError({"Error": {"Code": "404"}}, "HeadObject")
+            Path(p).write_bytes(self.data[k])
+
+        def upload_file(self, p, b, k, **kwargs):
+            self.data[k] = Path(p).read_bytes()
+
+    s3 = Storage()
+    for module in (pipeline, main):
+        monkeypatch.setattr(module, "bucket", "test")
+        monkeypatch.setattr(module, "aws", lambda service: s3)
+    monkeypatch.setattr(main, "queue", None)
+    monkeypatch.setattr(pipeline, "transcribe", lambda j: speech("thoda sa ghee"))
+    monkeypatch.setattr(pipeline, "watch", lambda batch, speech: {"0": "Orange frame"})
+    monkeypatch.setattr(
+        pipeline,
+        "agent",
+        lambda prompt, data, schema: (
+            pipeline.Gloss(translations=[]) if schema is pipeline.Gloss else draft()
+        ),
+    )
+    source = tmp_path / "video.mp4"
+    subprocess.run(
+        [
+            "ffmpeg",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=orange:s=160x128:r=10:d=31",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=duration=31",
+            "-c:v",
+            "libx264",
+            "-c:a",
+            "aac",
+            str(source),
+        ],
+        check=True,
+    )
+    job = setup.post(
+        "/jobs",
+        json=dict(
+            size=source.stat().st_size, language="mixed", consent=True, mime="video/mp4"
+        ),
+    ).json()
+    s3.data[job["url"]] = source.read_bytes()
+    path = "/jobs/" + job["id"]
+    assert setup.post(path + "/start").json()["status"] == "QUEUED"
+    worker.handle(job["id"])
+    result = setup.get(path).json()
+    assert result["status"] == "NEEDS_REVIEW", result
+    assert result["recipe"]["evidence"][0]["kind"] == "frame"
+    assert result["recipe"]["ingredients"][0]["status"] == "unknown"
+    correction = result["recipe"]
+    correction.pop("evidence")
+    correction["ingredients"][0]["quantity"] = "1 tsp"
+    assert setup.patch(path + "/answers", json=correction).status_code == 200
+    assert setup.get(path + "/export").json()["ingredients"][0]["quantity"] == "1 tsp"
