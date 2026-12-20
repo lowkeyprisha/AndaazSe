@@ -137,7 +137,9 @@ def test_video(tmp_path, setup, monkeypatch):
     )
     core.probe(path)
     frames = pipeline.frames(path, tmp_path)
-    assert len(frames) == 16 and frames[2][0] == 4 and frames[2][1].exists()
+    assert 2 <= len(frames) <= 6
+    assert frames[0][0] == 0 and frames[-1][0] >= 30
+    assert all(path.exists() for _, path in frames)
 
 
 def test_claim_once(setup, monkeypatch):

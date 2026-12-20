@@ -36,9 +36,20 @@ With Docker Compose, copy .env.example to .env and set a development profile and
 - Cognito invite-only login and API Gateway JWT validation protect a FastAPI Lambda. The API gets the owner from the verified gateway event. Keep Lambda private.
 - The browser sends an MP4/MOV directly to a private S3 temporary key using a ten-minute signed PUT bound to MIME and length. The API checks ownership and probes the uploaded bytes before copying them into a worker-only path.
 - DynamoDB stores jobs and current recipe versions. Conditional writes prevent stale saves and duplicate claims. SQS delivers IDs to a Fargate worker with no inbound ports. One task processes one job at a time.
-- FFmpeg normalizes the clip, Amazon Transcribe provides word timestamps, and the worker samples decoded frames about every two seconds. Bedrock receives batches of up to eight images with nearby text. Strands runs translation and structured synthesis. Timestamps are assigned from the transcript and decoded frames. Model-generated observations still require human review.
+- FFmpeg normalizes the clip, Amazon Transcribe provides word timestamps, and the worker samples timestamped candidates roughly four times per second. OpenCV selects frames locally. Bedrock receives batches of up to eight selected images with timestamped speech within three seconds of each image. Strands runs translation and structured synthesis. Timestamps are assigned from the transcript and decoded frames. Model-generated observations still require human review.
 - The validator checks reference IDs, orders steps and accepts only a restricted set of spoken numeric quantities with matching ingredient text and speech confidence. It deliberately underreports some quantities, especially translated ones. An observed label indicates a transcript match, not an independent guarantee. Keep recordings with multiple ingredients per phrase under close review.
 - Edited fields are versioned against the latest draft. The app keeps unsaved changes in tab storage. Saving updates the current recipe while preserving source evidence. JSON downloads include the transcript and observations. PDF uses the browser print dialog. Treat exports as private.
+
+## OpenCV frame selection
+
+FFmpeg preserves presentation timestamps from the normalized video. The worker analyzes smaller copies of candidate images with headless OpenCV, keeping the original JPEGs for inference.
+
+- Color histogram distance and pixel changes identify likely cuts. Selection favors a clear frame just inside each scene.
+- Pyramidal Lucas–Kanade optical flow follows corners between consecutive candidates. A forward–backward check rejects unreliable matches. Broad camera translation is discounted when features span the image. Pixel changes help when there are few corners.
+- Motion, sharpness and nearby speech influence ranking. The selector suppresses near-duplicates, keeps coverage of quiet stretches when the budget permits and sends at most 150 frames per clip. Batch caches depend on image bytes and timestamps.
+- These are visual heuristics. Fast gestures between samples, fades, camera shake and rapid edits can still lead to missed or redundant frames. Motion scores do not identify ingredients or measure quantities.
+
+Rebuild the worker image to apply changes. No new AWS services or permissions are required.
 
 ## API
 

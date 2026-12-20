@@ -1,5 +1,6 @@
 import json, re, subprocess, time
-from pathlib import Path
+from hashlib import sha256
+from vision import select_frames
 from botocore.exceptions import ClientError
 from core import aws, bucket, key, read, model, region, Schema, Draft
 
@@ -115,7 +116,7 @@ def transcribe(j):
     raise TimeoutError()
 
 
-def frames(source, folder):
+def frames(source, folder, speech=()):
     # The showinfo filter runs after temporal selection, before output frame numbering.
     log = subprocess.run(
         [
@@ -124,7 +125,7 @@ def frames(source, folder):
             "-i",
             str(source),
             "-vf",
-            r"select=isnan(prev_selected_t)+gte(t-prev_selected_t\,1.99),scale=640:-2,showinfo",
+            r"select=isnan(prev_selected_t)+gte(t-prev_selected_t\,0.24),scale=640:640:force_original_aspect_ratio=decrease:force_divisible_by=2,showinfo",
             "-fps_mode",
             "vfr",
             "-q:v",
@@ -136,16 +137,17 @@ def frames(source, folder):
         check=True,
     ).stderr.decode(errors="replace")
     stamps = re.findall(r"pts_time:\s*([0-9.e+-]+)", log)
-    if not 1 <= len(stamps) <= 152:
+    if not 1 <= len(stamps) <= 1252:
         raise ValueError("Frame count")
-    return [(float(t), folder / f"f{i + 1}.jpg") for i, t in enumerate(stamps)]
+    samples = [(float(t), folder / f"f{i + 1}.jpg") for i, t in enumerate(stamps)]
+    return select_frames(samples, speech)
 
 
 def watch(batch, speech):
     near = [
-        s["text"]
+        dict(start=s["start"], end=s["end"], text=s["text"])
         for s in speech
-        if s["end"] >= batch[0][0] - 3 and s["start"] <= batch[-1][0] + 3
+        if any(s["end"] >= t - 3 and s["start"] <= t + 3 for t, _ in batch)
     ]
     content = [
         {
@@ -321,7 +323,7 @@ def run(j, folder, stage):
     )
     speech = cache("speech", lambda: transcribe(j)) if audio else []
     stage("EXTRACTING")
-    samples = frames(source, folder)
+    samples = frames(source, folder, speech)
     stage("ANALYZING")
     if speech:
         for k in range(0, len(speech), 40):
@@ -341,7 +343,14 @@ def run(j, folder, stage):
     for k in range(0, len(samples), 8):
         read(j["id"])
         batch = samples[k : k + 8]
-        observations = cache("vision" + str(k), lambda: watch(batch, speech))
+        # Never attach observations from a previous selection to new timestamps.
+        fingerprint = sha256()
+        for timestamp, path in batch:
+            fingerprint.update(str(timestamp).encode())
+            fingerprint.update(path.read_bytes())
+        observations = cache(
+            "vision-cv-" + fingerprint.hexdigest(), lambda: watch(batch, speech)
+        )
         for i, (t, _) in enumerate(batch):
             if str(i) in observations:
                 evidence.append(

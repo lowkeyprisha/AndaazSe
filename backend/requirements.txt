@@ -5,3 +5,5 @@ boto3==1.45.5
 strands-agents==1.70.0
 mangum==0.22.0
 awslambdaric==4.2.3; sys_platform == "linux"
+opencv-python-headless==5.1.0.95
+numpy>=2,<3
